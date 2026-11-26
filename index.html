@@ -116,6 +116,9 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
 #btn-return { background: #fff0f0; color: #c00; border: 1px solid #e0b0b0; flex-basis: 100%; }
 
 .maplibregl-ctrl-top-right { margin-top: 4px; }
+
+/* SENTITS */
+#fab-sentits.on { background: #333; color: #fff; }
 </style>
 </head>
 <body>
@@ -134,6 +137,7 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
 <div id="map-wrap">
   <div id="map"></div>
   <div class="fab-col">
+    <button class="fab" id="fab-sentits" title="Mostrar sentits dels carrers">&#8646;</button>
     <button class="fab" id="fab-layers" title="Tipus de mapa">&#128506;</button>
     <button class="fab" id="fab-180" title="Mitja volta"><small>180&#176;</small></button>
     <button class="fab" id="fab-gps" title="La meva ubicaci&#243;">
@@ -280,7 +284,7 @@ map.addControl(new maplibregl.ScaleControl({ maxWidth: 90 }), 'bottom-left');
 var styleOk = false, tileErrors = 0;
 var FALLBACK = { vec: 'esri', osm: 'esri', esri: 'osm', sat: 'esri' };
 var triedLayers = {};
-map.on('style.load', function () { styleOk = true; addAccLayer(); });
+map.on('style.load', function () { styleOk = true; addAccLayer(); addSentitsLayer(); });
 map.on('error', function (e) {
   // si un mapa no carrega (servei caigut, bloquejat...), es canvia sol a un altre
   tileErrors++;
@@ -674,6 +678,120 @@ function updBeam() {
 }
 async function keepAwake() { try { if ('wakeLock' in navigator) gps.wake = await navigator.wakeLock.request('screen'); } catch (e) {} }
 document.addEventListener('visibilitychange', function () { if (gps.mode !== 'off' && document.visibilityState === 'visible') keepAwake(); });
+
+// ===================== SENTITS DELS CARRERS =====================
+// Dades: OpenStreetMap (api.openstreetmap.org), es baixen al moment al voltant del centre del mapa.
+var ROAD = /^(trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street)$/;
+var G = { nodes: {}, ways: {}, nodeWays: {}, boxes: [], loading: null };
+var DEG = Math.PI / 180;
+function hav(a, b) {
+  var dLat = (b[1] - a[1]) * DEG, dLon = (b[0] - a[0]) * DEG;
+  var s = Math.sin(dLat / 2) * Math.sin(dLat / 2) + Math.cos(a[1] * DEG) * Math.cos(b[1] * DEG) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 6371000 * 2 * Math.atan2(Math.sqrt(s), Math.sqrt(1 - s));
+}
+function brg(a, b) {
+  var y = Math.sin((b[0] - a[0]) * DEG) * Math.cos(b[1] * DEG);
+  var x = Math.cos(a[1] * DEG) * Math.sin(b[1] * DEG) - Math.sin(a[1] * DEG) * Math.cos(b[1] * DEG) * Math.cos((b[0] - a[0]) * DEG);
+  return (Math.atan2(y, x) / DEG + 360) % 360;
+}
+function angDiff(a, b) { var d = Math.abs(a - b) % 360; return d > 180 ? 360 - d : d; }
+// la trama Cerdà està girada uns 45°: cap al Besòs ≈ nord-est, cap a mar ≈ sud-est
+function sideOf(bearing) {
+  var r = (bearing - 45 + 360) % 360;
+  if (r < 45 || r >= 315) return 'Besòs';
+  if (r < 135) return 'mar';
+  if (r < 225) return 'Llobregat';
+  return 'muntanya';
+}
+function cap(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+function along(a, b, m) { var d = hav(a, b); var f = d > 0 ? Math.min(1, m / d) : 0; return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]; }
+function shortName(n) { return (n || 'carrer sense nom').replace(/^(Carrer|Avinguda|Passatge|Plaça|Pont|Passeig) (de la |de l'|del |dels |de les |de |d'|la |el )?/, ''); }
+
+function ingest(j, bbox) {
+  var add = [];
+  j.elements.forEach(function (e) {
+    if (e.type !== 'way' || !e.tags || !ROAD.test(e.tags.highway || '')) return;
+    if (G.ways[e.id]) return;
+    var ow = e.tags.oneway || (e.tags.junction === 'roundabout' ? 'yes' : 'no');
+    if (ow === '1' || ow === 'true') ow = 'yes';
+    if (ow !== 'yes' && ow !== '-1') ow = 'no';
+    var w = { id: e.id, name: e.tags.name || '', hw: e.tags.highway, ow: ow, nodes: e.nodes };
+    G.ways[e.id] = w; add.push(w);
+  });
+  j.elements.forEach(function (e) { if (e.type === 'node') G.nodes[e.id] = G.nodes[e.id] || [e.lon, e.lat]; });
+  add.forEach(function (w) {
+    w.nodes = w.nodes.filter(function (n) { return G.nodes[n]; });
+    w.nodes.forEach(function (n) { (G.nodeWays[n] = G.nodeWays[n] || []).push(w.id); });
+  });
+  G.boxes.push(bbox);
+}
+function covered(p) {
+  return G.boxes.some(function (b) { return p[0] > b[0] + 0.0009 && p[0] < b[2] - 0.0009 && p[1] > b[1] + 0.0007 && p[1] < b[3] - 0.0007; });
+}
+
+function loadArea(p) {
+  if (covered(p)) return Promise.resolve();
+  if (G.loading) return G.loading;
+  var bb = [p[0] - 0.003, p[1] - 0.00225, p[0] + 0.003, p[1] + 0.00225];   // uns 500 x 500 m (~3 MB)
+  var url = 'https://api.openstreetmap.org/api/0.6/map.json?bbox=' + bb.map(function (x) { return x.toFixed(5); }).join(',');
+  G.loading = fetch(url).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(function (j) { ingest(j, bb); G.loading = null; refreshSentits(); })
+    .catch(function (e) { G.loading = null; throw e; });
+  return G.loading;
+}
+
+// ---- capa de fletxes de sentit
+var sentitsOn = false;
+try { sentitsOn = localStorage.getItem('patrulles_sentits') === '1'; } catch (e) {}
+function sentitsGeo() {
+  var f = [];
+  for (var id in G.ways) {
+    var w = G.ways[id]; if (w.ow === 'no' || w.nodes.length < 2) continue;
+    var c = w.nodes.map(function (n) { return G.nodes[n]; }); if (w.ow === '-1') c = c.slice().reverse();
+    f.push({ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: c } });
+  }
+  return { type: 'FeatureCollection', features: f };
+}
+function refreshSentits() { var s = map.getSource('sentits'); if (s) s.setData(sentitsGeo()); }
+function arrowImage() {
+  var c = document.createElement('canvas'); c.width = c.height = 40; var x = c.getContext('2d');
+  x.lineCap = 'round'; x.lineJoin = 'round';
+  function p() { x.beginPath(); x.moveTo(7, 20); x.lineTo(33, 20); x.moveTo(23, 10); x.lineTo(33, 20); x.lineTo(23, 30); }
+  p(); x.strokeStyle = '#fff'; x.lineWidth = 9; x.stroke();
+  p(); x.strokeStyle = '#1b1b1b'; x.lineWidth = 4.5; x.stroke();
+  return x.getImageData(0, 0, 40, 40);
+}
+function addSentitsLayer() {
+  try {
+    if (!map.hasImage('sentit-arrow')) map.addImage('sentit-arrow', arrowImage(), { pixelRatio: 2 });
+    if (!map.getSource('sentits')) {
+      map.addSource('sentits', { type: 'geojson', data: sentitsGeo() });
+      map.addLayer({ id: 'sentits', type: 'symbol', source: 'sentits', minzoom: 15,
+        layout: { 'symbol-placement': 'line', 'symbol-spacing': 70, 'icon-image': 'sentit-arrow', 'icon-allow-overlap': true,
+          'icon-ignore-placement': true, 'icon-rotation-alignment': 'map', 'icon-size': 1, visibility: sentitsOn ? 'visible' : 'none' } });
+    }
+  } catch (e) {}
+}
+function setSentitsVis() {
+  if (map.getLayer('sentits')) map.setLayoutProperty('sentits', 'visibility', sentitsOn ? 'visible' : 'none');
+  document.getElementById('fab-sentits').classList.toggle('on', sentitsOn);
+}
+function loadAroundCenter() {
+  if (!sentitsOn || map.getZoom() < 15) return;
+  var c = map.getCenter();
+  loadArea([c.lng, c.lat]).catch(function () { setStatus('No s\'han pogut baixar els sentits d\'OpenStreetMap. Revisa la connexió.'); });
+}
+map.on('moveend', loadAroundCenter);
+document.getElementById('fab-sentits').onclick = function () {
+  sentitsOn = !sentitsOn; try { localStorage.setItem('patrulles_sentits', sentitsOn ? '1' : '0'); } catch (e) {}
+  setSentitsVis();
+  if (sentitsOn) {
+    if (map.getZoom() < 15) map.easeTo({ zoom: 16, duration: 500 });
+    setStatus('Sentits activats: fletxa = sentit únic; carrers sense fletxa = doble sentit. Font: OpenStreetMap.');
+    loadAroundCenter();
+  } else setStatus('Sentits amagats.');
+};
+setSentitsVis();
 
 window._app = { map: map, deploy: deploy, units: function () { return units; }, setLayer: setLayer };
 }
