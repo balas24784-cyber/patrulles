@@ -119,6 +119,30 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
 
 /* SENTITS */
 #fab-sentits.on { background: #333; color: #fff; }
+
+/* CERCADOR D'ADRECES */
+#search-wrap { position: absolute; left: 8px; top: 8px; right: 52px; z-index: 8; max-width: 440px; }
+#search-box { display: flex; background: #fff; border-radius: 22px; box-shadow: 0 2px 8px rgba(0,0,0,.3); overflow: hidden; }
+#search-in { flex: 1; min-width: 0; border: none; padding: 11px 14px; font-size: 15px; outline: none; background: transparent; }
+#search-box button { border: none; background: none; font-size: 18px; padding: 0 12px; color: #555; cursor: pointer; }
+#search-x { display: none; }
+#search-res { margin-top: 6px; background: #fff; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,.3); overflow: hidden; display: none; max-height: 45vh; overflow-y: auto; }
+#search-res.visible { display: block; }
+#search-res .it { padding: 10px 14px; border-bottom: 1px solid #eee; cursor: pointer; font-size: 14px; color: #222; }
+#search-res .it:last-child { border-bottom: none; }
+#search-res .it small { display: block; color: #777; font-size: 12px; margin-top: 1px; }
+#search-res .it:active, #search-res .it:hover { background: #f1f5fb; }
+#search-res .msg { padding: 10px 14px; font-size: 13px; color: #666; }
+#pin-panel { margin-top: 6px; background: #fff; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,.3); padding: 9px 12px; display: none; font-size: 13px; }
+#pin-panel.visible { display: block; }
+#pin-panel b { display: block; font-size: 14px; color: #222; margin-bottom: 6px; }
+#pin-panel .row { display: flex; gap: 6px; flex-wrap: wrap; }
+#pin-panel .row button, #pin-panel .row select { padding: 7px 9px; border-radius: 8px; border: 1px solid #ccc; background: #f7f7f7; font-size: 12px; font-weight: bold; color: #333; }
+#pin-panel .row .gm { background: #1a73e8; color: #fff; border-color: #1a73e8; }
+#pin-panel .row .rm { color: #c00; }
+.pin-mk { display: flex; flex-direction: column; align-items: center; pointer-events: none; }
+.pin-mk .pl { background: #c5221f; color: #fff; font-size: 12px; font-weight: bold; padding: 4px 9px; border-radius: 12px; border: 2px solid #fff; box-shadow: 0 2px 6px rgba(0,0,0,.4); white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.pin-mk .pt { width: 0; height: 0; border-left: 8px solid transparent; border-right: 8px solid transparent; border-top: 11px solid #c5221f; }
 </style>
 </head>
 <body>
@@ -136,6 +160,15 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
 
 <div id="map-wrap">
   <div id="map"></div>
+  <div id="search-wrap">
+    <div id="search-box">
+      <input id="search-in" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Buscar adre&#231;a o cru&#239;lla">
+      <button id="search-x" title="Esborrar">&#10005;</button>
+      <button id="search-go" title="Buscar">&#128269;</button>
+    </div>
+    <div id="search-res"></div>
+    <div id="pin-panel"></div>
+  </div>
   <div class="fab-col">
     <button class="fab" id="fab-sentits" title="Mostrar sentits dels carrers">&#8646;</button>
     <button class="fab" id="fab-layers" title="Tipus de mapa">&#128506;</button>
@@ -284,7 +317,7 @@ map.addControl(new maplibregl.ScaleControl({ maxWidth: 90 }), 'bottom-left');
 var styleOk = false, tileErrors = 0;
 var FALLBACK = { vec: 'esri', osm: 'esri', esri: 'osm', sat: 'esri' };
 var triedLayers = {};
-map.on('style.load', function () { styleOk = true; addAccLayer(); addSentitsLayer(); });
+map.on('style.load', function () { styleOk = true; addAccLayer(); addSentitsLayer(); addPinLayer(); });
 map.on('error', function (e) {
   // si un mapa no carrega (servei caigut, bloquejat...), es canvia sol a un altre
   tileErrors++;
@@ -383,6 +416,7 @@ function undeploy(id) {
 
 map.on('click', function (e) {
   document.getElementById('layer-menu').classList.remove('visible');
+  document.getElementById('search-res').classList.remove('visible');
   if (armedId) { var id = armedId; disarm(); deploy(id, e.lngLat); }
 });
 
@@ -792,6 +826,170 @@ document.getElementById('fab-sentits').onclick = function () {
   } else setStatus('Sentits amagats.');
 };
 setSentitsVis();
+
+// ===================== CERCADOR D'ADRECES I CRUÏLLES =====================
+// Adreces: Photon (OpenStreetMap) i, si falla, Nominatim. Cruïlles: Overpass (OpenStreetMap).
+// Sempre es pot obrir el punt o la cerca a Google Maps.
+var SEARCH_BBOX = [2.05, 41.32, 2.25, 41.47];   // Barcelona i voltants
+var sIn = document.getElementById('search-in'), sRes = document.getElementById('search-res'), pinPanel = document.getElementById('pin-panel');
+var pin = { lngLat: null, label: '', marker: null, radius: 0 };
+var lastResults = [], searchSeq = 0, typeTimer = null;
+
+function esc(t) { return String(t).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+function cleanQ(q) {
+  return q.replace(/\b(calle|carrer|avenida|avda|avinguda|plaza|pza|pla\u00e7a|placa|paseo|passeig)\b\.?\s*(de la |de les |del |dels |de l'|de |d')?/gi, '')
+          .replace(/(^|\s)(c\/|c\.|av\.|pl\.|pg\.|ptge\.)\s*/gi, ' ').replace(/,/g, ' ').replace(/\s+/g, ' ').trim();
+}
+// "Pujades amb Llacuna", "Pujades y Llacuna", "Pujades / Llacuna", "Pujades esquina Llacuna"...
+function crossParts(q) {
+  var t = q.trim();
+  var m = /^(.+?)\s+(amb|con|y|i|x|esquina|cantonada|cant\.|&|\/)\s+(.+)$/i.exec(t);
+  if (!m) { var m2 = /^(.+?)\s*[\/&]\s*(.+)$/.exec(t); if (m2) m = [t, m2[1], '/', m2[2]]; }
+  if (!m) return null;
+  var a = cleanQ(m[1]), b = cleanQ(m[3]);
+  if (!a || !b || /\d/.test(a) || /\d/.test(b)) return null;
+  return [a, b];
+}
+function fetchT(url, ms) {
+  var ac = new AbortController(); var t = setTimeout(function () { ac.abort(); }, ms || 8000);
+  return fetch(url, { signal: ac.signal }).then(function (r) { clearTimeout(t); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+}
+function photon(q) {
+  var c = map.getCenter();
+  var url = 'https://photon.komoot.io/api/?q=' + encodeURIComponent(q) + '&bbox=' + SEARCH_BBOX.join(',') + '&lat=' + c.lat.toFixed(4) + '&lon=' + c.lng.toFixed(4) + '&limit=7';
+  return fetchT(url, 7000).then(function (j) {
+    return j.features.map(function (f) {
+      var p = f.properties, line1 = '', line2 = [];
+      var addr = p.street ? p.street + (p.housenumber ? ' ' + p.housenumber : '') : (p.housenumber ? '' : '');
+      if (p.street && p.housenumber) { line1 = addr; if (p.name && p.name !== p.street) line2.push(p.name); }
+      else if (p.name && p.name !== p.street) { line1 = p.name; if (addr) line2.push(addr); }
+      else line1 = addr || p.name || '';
+      if (p.district) line2.push(p.district); else if (p.locality) line2.push(p.locality);
+      if (p.city && p.city !== 'Barcelona') line2.push(p.city);
+      return { ll: f.geometry.coordinates, t: line1, s: line2.join(' \u00b7 ') };
+    }).filter(function (r) { return r.t; });
+  });
+}
+function nominatim(q) {
+  var b = SEARCH_BBOX;
+  var url = 'https://nominatim.openstreetmap.org/search?format=json&limit=6&countrycodes=es&bounded=1&viewbox=' + [b[0], b[3], b[2], b[1]].join(',') + '&q=' + encodeURIComponent(q);
+  return fetchT(url, 8000).then(function (j) {
+    return j.map(function (x) { var parts = x.display_name.split(', '); return { ll: [+x.lon, +x.lat], t: parts.slice(0, 2).join(', '), s: parts.slice(2, 4).join(', ') }; });
+  });
+}
+function rxName(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[aàá]/gi, '[aàá]').replace(/[eèé]/gi, '[eèé]').replace(/[iíï]/gi, '[iíï]').replace(/[oòó]/gi, '[oòó]').replace(/[uúü]/gi, '[uúü]'); }
+function crossing(a, b) {
+  var bb = SEARCH_BBOX[1] + ',' + SEARCH_BBOX[0] + ',' + SEARCH_BBOX[3] + ',' + SEARCH_BBOX[2];
+  var q = '[out:json][timeout:12];way(' + bb + ')["highway"]["name"~"' + rxName(a) + '",i]->.a;way(' + bb + ')["highway"]["name"~"' + rxName(b) + '",i]->.b;node(w.a)(w.b);out;';
+  var mirrors = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'];
+  function tryM(i) {
+    if (i >= mirrors.length) return Promise.reject(new Error('overpass'));
+    return fetchT(mirrors[i] + '?data=' + encodeURIComponent(q), 9000).catch(function () { return tryM(i + 1); });
+  }
+  return tryM(0).then(function (j) {
+    // agrupa els nodes propers (calçades dobles) en una sola cruïlla
+    var groups = [];
+    j.elements.forEach(function (e) {
+      var p = [e.lon, e.lat], g = groups.find(function (g) { return hav(g.ll, p) < 90; });
+      if (g) { g.n++; g.ll = [(g.ll[0] * (g.n - 1) + p[0]) / g.n, (g.ll[1] * (g.n - 1) + p[1]) / g.n]; } else groups.push({ ll: p, n: 1 });
+    });
+    var c = map.getCenter(), cc = [c.lng, c.lat];
+    groups.sort(function (x, y) { return hav(x.ll, cc) - hav(y.ll, cc); });
+    return groups.map(function (g) { return { ll: g.ll, t: cap(a) + ' amb ' + cap(b), s: 'Cru\u00eflla \u00b7 a ' + (hav(g.ll, cc) / 1000).toFixed(1) + ' km del centre del mapa' }; });
+  });
+}
+function cap(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+function gmSearchUrl(text) { return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(text + ', Barcelona'); }
+
+function showResults(list, rawQ, note) {
+  lastResults = list;
+  var h = '';
+  if (note) h += '<div class="msg">' + esc(note) + '</div>';
+  list.forEach(function (r, i) { h += '<div class="it" data-i="' + i + '">' + esc(r.t) + (r.s ? '<small>' + esc(r.s) + '</small>' : '') + '</div>'; });
+  if (rawQ) h += '<div class="it" data-gm="1">Buscar \u00ab' + esc(rawQ) + '\u00bb a Google Maps<small>S\'obre a l\'app de Google Maps</small></div>';
+  sRes.innerHTML = h; sRes.classList.toggle('visible', !!h);
+}
+sRes.addEventListener('click', function (e) {
+  var it = e.target.closest('.it'); if (!it) return;
+  if (it.getAttribute('data-gm')) { window.open(gmSearchUrl(sIn.value.trim()), '_blank'); return; }
+  var r = lastResults[+it.getAttribute('data-i')]; if (r) choose(r);
+});
+function runSearch(final) {
+  var q = sIn.value.trim(), seq = ++searchSeq;
+  document.getElementById('search-x').style.display = q ? 'block' : 'none';
+  if (q.length < 3) { sRes.classList.remove('visible'); return; }
+  var cp = crossParts(q);
+  if (cp) {
+    if (!final) { showResults([], q, 'Cru\u00eflla: prem Intro o la lupa per buscar-la.'); return; }
+    showResults([], null, 'Buscant la cru\u00eflla ' + cp[0] + ' amb ' + cp[1] + '...');
+    crossing(cp[0], cp[1]).then(function (list) {
+      if (seq !== searchSeq) return;
+      if (!list.length) { showResults([], q, 'No trobo aquesta cru\u00eflla. Revisa els noms dels carrers.'); return; }
+      if (list.length === 1) choose(list[0]); else showResults(list, q, 'Hi ha ' + list.length + ' cru\u00eflles amb aquests noms:');
+    }).catch(function () { if (seq === searchSeq) showResults([], q, 'El servei de cru\u00eflles no respon ara. Prova amb una adre\u00e7a amb n\u00famero o obre-ho a Google Maps.'); });
+    return;
+  }
+  var cq = cleanQ(q) || q;
+  photon(cq).catch(function () { return nominatim(cq); }).then(function (list) {
+    if (seq !== searchSeq) return;
+    if (!list.length) return nominatim(cq).then(function (l2) { if (seq === searchSeq) { if (final && l2.length) choose(l2[0]); else showResults(l2, q, l2.length ? null : 'Sense resultats.'); } });
+    if (final) choose(list[0]); else showResults(list, q);
+  }).catch(function () { if (seq === searchSeq) showResults([], q, 'El cercador no respon. Revisa la connexi\u00f3 o obre-ho a Google Maps.'); });
+}
+sIn.addEventListener('input', function () { clearTimeout(typeTimer); typeTimer = setTimeout(function () { runSearch(false); }, 350); });
+sIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); clearTimeout(typeTimer); runSearch(true); } if (e.key === 'Escape') { sRes.classList.remove('visible'); sIn.blur(); } });
+sIn.addEventListener('focus', function () { if (lastResults.length || sIn.value.trim().length >= 3) runSearch(false); });
+document.getElementById('search-go').onclick = function () { clearTimeout(typeTimer); runSearch(true); };
+document.getElementById('search-x').onclick = function () { sIn.value = ''; lastResults = []; sRes.classList.remove('visible'); this.style.display = 'none'; sIn.focus(); };
+
+// ---- punt marcat i perímetre
+function circleGeo(ll, r) {
+  if (!ll || !r) return { type: 'FeatureCollection', features: [] };
+  var pts = [], lat = ll[1] * DEG;
+  for (var i = 0; i <= 64; i++) { var a = i / 64 * 2 * Math.PI; pts.push([ll[0] + r * Math.sin(a) / (111320 * Math.cos(lat)), ll[1] + r * Math.cos(a) / 110540]); }
+  return { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [pts] } };
+}
+function addPinLayer() {
+  try {
+    if (map.getSource('perim')) return;
+    map.addSource('perim', { type: 'geojson', data: circleGeo(pin.lngLat, pin.radius) });
+    map.addLayer({ id: 'perim-fill', type: 'fill', source: 'perim', paint: { 'fill-color': '#c5221f', 'fill-opacity': 0.13 } });
+    map.addLayer({ id: 'perim-line', type: 'line', source: 'perim', paint: { 'line-color': '#c5221f', 'line-width': 2.5, 'line-dasharray': [2, 1.5] } });
+  } catch (e) {}
+}
+function updPerim() { var s = map.getSource('perim'); if (s) s.setData(circleGeo(pin.lngLat, pin.radius)); }
+function choose(r) {
+  sRes.classList.remove('visible'); sIn.blur();
+  pin.lngLat = r.ll; pin.label = r.t;
+  if (pin.marker) pin.marker.remove();
+  var el = document.createElement('div'); el.className = 'pin-mk';
+  el.innerHTML = '<div class="pl">' + esc(r.t) + '</div><div class="pt"></div>';
+  pin.marker = new maplibregl.Marker({ element: el, anchor: 'bottom' }).setLngLat(r.ll).addTo(map);
+  if (gps.mode === 'follow' || gps.mode === 'heading') { gps.mode = 'on'; paintGps(); }
+  map.flyTo({ center: r.ll, zoom: Math.max(map.getZoom(), 17.5), duration: 900 });
+  updPerim(); renderPin();
+  setStatus('\ud83d\udccd ' + r.t + (r.s ? ' \u00b7 ' + r.s : ''));
+}
+function renderPin() {
+  if (!pin.lngLat) { pinPanel.classList.remove('visible'); return; }
+  var ll = pin.lngLat[1].toFixed(6) + ',' + pin.lngLat[0].toFixed(6);
+  pinPanel.innerHTML = '<b>\ud83d\udccd ' + esc(pin.label) + '</b><div class="row">'
+    + '<select id="pin-r"><option value="0">Sense per\u00edmetre</option>' + [25, 50, 100, 200, 300, 500].map(function (v) { return '<option value="' + v + '"' + (v === pin.radius ? ' selected' : '') + '>Per\u00edmetre ' + v + ' m</option>'; }).join('') + '</select>'
+    + '<button class="gm" data-u="https://www.google.com/maps/search/?api=1&query=' + ll + '">Google Maps</button>'
+    + '<button data-u="https://www.google.com/maps/dir/?api=1&destination=' + ll + '&travelmode=driving">Com arribar</button>'
+    + '<button class="rm" id="pin-rm">\u2715 Treure</button></div>';
+  pinPanel.classList.add('visible');
+}
+pinPanel.addEventListener('click', function (e) {
+  var b = e.target.closest('button'); if (!b) return;
+  if (b.id === 'pin-rm') { if (pin.marker) pin.marker.remove(); pin.marker = null; pin.lngLat = null; pin.radius = 0; updPerim(); renderPin(); setStatus(''); return; }
+  var u = b.getAttribute('data-u'); if (u) window.open(u, '_blank');
+});
+pinPanel.addEventListener('change', function (e) {
+  if (e.target.id !== 'pin-r') return;
+  pin.radius = +e.target.value; updPerim();
+  if (pin.radius) map.fitBounds([[pin.lngLat[0] - pin.radius * 1.4 / 83600, pin.lngLat[1] - pin.radius * 1.4 / 110540], [pin.lngLat[0] + pin.radius * 1.4 / 83600, pin.lngLat[1] + pin.radius * 1.4 / 110540]], { duration: 600, padding: 30 });
+});
 
 window._app = { map: map, deploy: deploy, units: function () { return units; }, setLayer: setLayer };
 }
