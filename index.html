@@ -878,8 +878,46 @@ function nominatim(q) {
   });
 }
 function rxName(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[aàá]/gi, '[aàá]').replace(/[eèé]/gi, '[eèé]').replace(/[iíï]/gi, '[iíï]').replace(/[oòó]/gi, '[oòó]').replace(/[uúü]/gi, '[uúü]'); }
+// ---- índex propi de cruïlles de Sant Martí (fitxer cruilles_sant_marti.json al mateix repositori)
+var CROSS_FILE = 'cruilles_sant_marti.json', crossIdx = null, crossIdxP = null;
+function normName(s) {
+  return s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[''`´.,()]/g, ' ')
+    .replace(/\b(carrer|calle|avinguda|avenida|av|passatge|pasaje|placa|plaza|passeig|paseo|ptge|pg|c)\b/g, ' ')
+    .replace(/\b(de|del|dels|la|les|el|els|l|d|y|i)\b/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function loadCrossIdx() {
+  if (crossIdx) return Promise.resolve(crossIdx);
+  if (!crossIdxP) crossIdxP = fetchT(CROSS_FILE + '?v=1', 8000).then(function (j) {
+    j.nn = j.n.map(normName); crossIdx = j; return j;
+  }).catch(function (e) { crossIdxP = null; throw e; });
+  return crossIdxP;
+}
+function nameMatches(nn, q) { var t = normName(q).split(' ').filter(Boolean); if (!t.length) return false; var w = nn.split(' '); return t.every(function (x) { return w.some(function (y) { return y.indexOf(x) === 0; }); }); }
+function crossFromIdx(a, b) {
+  return loadCrossIdx().then(function (j) {
+    var okA = {}, okB = {};
+    j.nn.forEach(function (nn, i) { if (nameMatches(nn, a)) okA[i] = 1; if (nameMatches(nn, b)) okB[i] = 1; });
+    var pts = [];
+    j.x.forEach(function (e) { if ((okA[e[0]] && okB[e[1]]) || (okB[e[0]] && okA[e[1]])) pts.push([e[2], e[3]]); });
+    return groupCross(pts, a, b);
+  });
+}
+function groupCross(pts, a, b) {
+  var groups = [];
+  pts.forEach(function (p) {
+    var g = groups.find(function (g) { return hav(g.ll, p) < 90; });
+    if (g) { g.n++; g.ll = [(g.ll[0] * (g.n - 1) + p[0]) / g.n, (g.ll[1] * (g.n - 1) + p[1]) / g.n]; } else groups.push({ ll: p.slice(), n: 1 });
+  });
+  var c = map.getCenter(), cc = [c.lng, c.lat];
+  groups.sort(function (x, y) { return hav(x.ll, cc) - hav(y.ll, cc); });
+  return groups.map(function (g) { return { ll: g.ll, t: cap(a) + ' amb ' + cap(b), s: 'Cruïlla · a ' + (hav(g.ll, cc) / 1000).toFixed(1) + ' km del centre del mapa' }; });
+}
+// primer l'índex propi; si no hi és (fora de Sant Martí) o no carrega, Overpass
 function crossing(a, b) {
-  var bb = SEARCH_BBOX[1] + ',' + SEARCH_BBOX[0] + ',' + SEARCH_BBOX[3] + ',' + SEARCH_BBOX[2];
+  return crossFromIdx(a, b).then(function (list) { return list.length ? list : crossingOverpass(a, b); }, function () { return crossingOverpass(a, b); });
+}
+function crossingOverpass(a, b) {
+  var bb =SEARCH_BBOX[1] + ',' + SEARCH_BBOX[0] + ',' + SEARCH_BBOX[3] + ',' + SEARCH_BBOX[2];
   var q = '[out:json][timeout:12];way(' + bb + ')["highway"]["name"~"' + rxName(a) + '",i]->.a;way(' + bb + ')["highway"]["name"~"' + rxName(b) + '",i]->.b;node(w.a)(w.b);out;';
   var mirrors = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'];
   function tryM(i) {
@@ -887,15 +925,7 @@ function crossing(a, b) {
     return fetchT(mirrors[i] + '?data=' + encodeURIComponent(q), 9000).catch(function () { return tryM(i + 1); });
   }
   return tryM(0).then(function (j) {
-    // agrupa els nodes propers (calçades dobles) en una sola cruïlla
-    var groups = [];
-    j.elements.forEach(function (e) {
-      var p = [e.lon, e.lat], g = groups.find(function (g) { return hav(g.ll, p) < 90; });
-      if (g) { g.n++; g.ll = [(g.ll[0] * (g.n - 1) + p[0]) / g.n, (g.ll[1] * (g.n - 1) + p[1]) / g.n]; } else groups.push({ ll: p, n: 1 });
-    });
-    var c = map.getCenter(), cc = [c.lng, c.lat];
-    groups.sort(function (x, y) { return hav(x.ll, cc) - hav(y.ll, cc); });
-    return groups.map(function (g) { return { ll: g.ll, t: cap(a) + ' amb ' + cap(b), s: 'Cru\u00eflla \u00b7 a ' + (hav(g.ll, cc) / 1000).toFixed(1) + ' km del centre del mapa' }; });
+    return groupCross(j.elements.map(function (e) { return [e.lon, e.lat]; }), a, b);
   });
 }
 function cap(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
